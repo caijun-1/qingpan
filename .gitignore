@@ -1,0 +1,29 @@
+# ---------------- Python ----------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# ---------------- 打包产物 ----------------
+# PyInstaller
+build/
+dist/
+*.spec
+
+# 编译出的单文件程序，通过 GitHub Releases 分发，不进入版本历史
+*.exe
+
+# ---------------- 本地开发 ----------------
+.screenshots/
+.trae-html-share-packages/
+.vscode/
+.idea/
+*.log
+
+# ---------------- 系统文件 ----------------
+Thumbs.db
+desktop.ini
+.DS_Store
