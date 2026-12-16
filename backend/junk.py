@@ -1,366 +1,216 @@
-"""垃圾文件的定义与扫描。
+"""Match a finite set of cache rules, or find generated caches in a chosen project."""
 
-设计原则：
-1. 只统计白名单目录 / 匹配规则内的文件，绝不递归删除整块磁盘；
-2. 不跟随符号链接、不进入挂载点；
-3. 扫描与清理使用同一套规则，保证“看到多少就能清多少”；
-4. 占用中的文件自动跳过。
-"""
 from __future__ import annotations
 
-import glob
 import os
-import time
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 
-# ---------------------------------------------------------------------------
-# 工具
-# ---------------------------------------------------------------------------
+from backend.paths import (
+    ALWAYS_SKIP,
+    FILE_ZONES,
+    PRIVATE_DIRS,
+    Context,
+    File,
+    expand_dirs,
+    key,
+    plain_dir,
+    safe_chain,
+    walk,
+)
+from backend.results import MAX_ITEMS, Bucket, Scan
+from backend.rules import DEV, Locations, Rule, Source, rules_for
 
-SKIP_FILE_NAMES = {
-    "desktop.ini",
-    "thumbs.db",
-}
+PY_CACHE = {"__pycache__": ("*.pyc", "*.pyo"), ".pytest_cache": (), ".mypy_cache": (), ".ruff_cache": ()}
+WEB_CACHE = {"node_modules": (".cache", ".vite"), ".next": ("cache",), ".turbo": ("cache",)}
+NO_PROJECT_DESCENT = (
+    ALWAYS_SKIP
+    | PRIVATE_DIRS
+    | FILE_ZONES
+    | {
+        ".venv",
+        "venv",
+        "env",
+        "vendor",
+        "dist",
+        "build",
+        "target",
+        "out",
+        ".idea",
+        ".gradle",
+    }
+)
 
 
-def expand(path: str) -> str:
-    return os.path.expandvars(os.path.expanduser(path))
-
-
-def _is_reparse(entry: os.DirEntry) -> bool:
-    try:
-        return bool(entry.stat(follow_symlinks=False).st_file_attributes & 0x400)
-    except (OSError, AttributeError):
-        return False
-
-
-def walk_files(root: str, min_age: float = 0, exclude_names: set[str] | None = None):
-    """遍历目录下的普通文件，产出 (path, size)。
-
-    min_age: 仅返回修改时间早于 N 秒的文件，避免误删正在使用的临时文件。
-    """
-    if not root or not os.path.isdir(root):
+def project_sources(root: str, ctx: Context) -> Iterator[tuple[str, Source]]:
+    """Never treat the parent build output, environment or dependencies as junk."""
+    if not safe_chain(root) or ctx.excluded(root):
         return
-    now = time.time()
     stack = [root]
     while stack:
         current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                for entry in it:
-                    try:
-                        if entry.is_symlink():
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            if _is_reparse(entry):
-                                continue
-                            stack.append(entry.path)
-                        elif entry.is_file(follow_symlinks=False):
-                            if exclude_names and entry.name.lower() in exclude_names:
-                                continue
-                            st = entry.stat(follow_symlinks=False)
-                            if min_age and now - st.st_mtime < min_age:
-                                continue
-                            yield entry.path, st.st_size
-                    except OSError:
-                        continue
-        except OSError:
+        ctx.tick(current)
+        if not plain_dir(current):
             continue
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    ctx.check()
+                    name = entry.name.lower()
+                    if name in NO_PROJECT_DESCENT or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if not plain_dir(entry.path) or ctx.excluded(entry.path):
+                        continue
+                    if name in PY_CACHE:
+                        yield "py", Source(entry.path, PY_CACHE[name])
+                    elif name in WEB_CACHE:
+                        for folder in WEB_CACHE[name]:
+                            yield "web", Source(os.path.join(entry.path, folder))
+                    else:
+                        stack.append(entry.path)
+        except OSError:
+            ctx.skipped += 1
 
 
-def iter_glob(pattern: str):
-    for path in glob.iglob(pattern, recursive=True):
-        if os.path.isfile(path) and not os.path.islink(path):
-            try:
-                yield path, os.path.getsize(path)
-            except OSError:
+def project_rules(root: str, ctx: Context) -> list[Rule]:
+    ctx.stage = "正在定位项目缓存"
+    sources = {"py": [], "web": []}
+    for kind, src in project_sources(root, ctx):
+        sources[kind].append(src)
+    return [
+        Rule(
+            "project_py",
+            "Python 项目缓存",
+            "字节码以及 pytest、mypy、Ruff 缓存。",
+            DEV,
+            tuple(sources["py"]),
+            "review",
+        ),
+        Rule(
+            "project_web",
+            "前端构建缓存",
+            "只匹配依赖目录下的 .cache、.vite 与 Next.js、Turbo 缓存。",
+            DEV,
+            tuple(sources["web"]),
+            "review",
+        ),
+    ]
+
+
+class _Claims:
+    """One count per local path, with one memory limit for all workers."""
+
+    def __init__(self):
+        self.paths: set[str] = set()
+        self.lock = threading.Lock()
+
+    def claim(self, path: str, ctx: Context) -> bool:
+        ident = key(path)
+        with self.lock:
+            if ident in self.paths:
+                return False
+            if len(self.paths) >= MAX_ITEMS:
+                ctx.truncated = True
+                return False
+            self.paths.add(ident)
+            return True
+
+
+def _scan(rule: Rule, ctx: Context, seen: _Claims, age_days: int) -> Bucket:
+    protected = rule.risk == "protected"
+    age = 0 if protected else max(age_days, rule.age)
+    bucket = Bucket(rule.id, rule.name, rule.desc, rule.group, rule.risk, age, rule.admin)
+    before = ctx.skipped
+    roots = set()
+    for src in rule.sources:
+        for root in expand_dirs(src.path, ctx):
+            # A second source may intentionally restrict a different filename pattern.
+            if (key(root), src.patterns) in roots:
                 continue
-
-
-# ---------------------------------------------------------------------------
-# 分类定义
-# ---------------------------------------------------------------------------
-
-LOCAL = expand("%LOCALAPPDATA%")
-APPDATA = expand("%APPDATA%")
-WINDIR = expand("%SystemRoot%") or r"C:\Windows"
-TEMP = expand("%TEMP%") or os.path.join(LOCAL, "Temp")
-PROGRAMDATA = expand("%ProgramData%") or r"C:\ProgramData"
-PROGRAM_FILES = expand("%ProgramFiles%") or r"C:\Program Files"
-PROGRAM_FILES_X86 = expand("%ProgramFiles(x86)%") or r"C:\Program Files (x86)"
-
-BROWSER_CACHE_DIRS = [
-    os.path.join(LOCAL, "Microsoft", "Edge", "User Data", "*", "Cache"),
-    os.path.join(LOCAL, "Microsoft", "Edge", "User Data", "*", "Code Cache"),
-    os.path.join(LOCAL, "Microsoft", "Edge", "User Data", "*", "GPUCache"),
-    os.path.join(LOCAL, "Microsoft", "Edge", "User Data", "*", "DawnCache"),
-    os.path.join(LOCAL, "Google", "Chrome", "User Data", "*", "Cache"),
-    os.path.join(LOCAL, "Google", "Chrome", "User Data", "*", "Code Cache"),
-    os.path.join(LOCAL, "Google", "Chrome", "User Data", "*", "GPUCache"),
-    os.path.join(LOCAL, "Google", "Chrome", "User Data", "*", "DawnCache"),
-    os.path.join(LOCAL, "BraveSoftware", "Brave-Browser", "User Data", "*", "Cache"),
-    os.path.join(LOCAL, "BraveSoftware", "Brave-Browser", "User Data", "*", "Code Cache"),
-    os.path.join(APPDATA, "Mozilla", "Firefox", "Profiles", "*", "cache2"),
-    os.path.join(LOCAL, "360Chrome", "Chrome", "User Data", "*", "Cache"),
-    os.path.join(LOCAL, "Tencent", "QQBrowser", "User Data", "*", "Cache"),
-]
-
-APP_CACHE_DIRS = [
-    os.path.join(APPDATA, "discord", "Cache"),
-    os.path.join(APPDATA, "discord", "Code Cache"),
-    os.path.join(APPDATA, "Microsoft", "Teams", "Cache"),
-    os.path.join(APPDATA, "Microsoft", "Teams", "Code Cache"),
-    os.path.join(APPDATA, "Slack", "Cache"),
-    os.path.join(APPDATA, "Code", "Cache"),
-    os.path.join(APPDATA, "Code", "CachedData"),
-    os.path.join(LOCAL, "Netease", "CloudMusic", "Cache"),
-    os.path.join(LOCAL, "BaiduYunGuanjia", "cache"),
-    os.path.join(LOCAL, "JianyingPro", "User Data", "Cache"),
-    os.path.join(LOCAL, "DingTalk", "media_cache"),
-    os.path.join(PROGRAM_FILES_X86, "Steam", "appcache"),
-    os.path.join(PROGRAM_FILES_X86, "Steam", "steamapps", "shadercache"),
-]
-
-CATEGORIES: list[dict] = [
-    {
-        "id": "temp_user",
-        "name": "临时文件",
-        "desc": "软件运行时产生的临时数据，可以放心删除",
-        "group": "系统垃圾",
-        "risk": "safe",
-        "admin": False,
-        "kind": "tree",
-        "roots": [TEMP],
-        "min_age": 3600,
-    },
-    {
-        "id": "temp_system",
-        "name": "系统临时文件",
-        "desc": "Windows 临时目录中的残留数据",
-        "group": "系统垃圾",
-        "risk": "safe",
-        "admin": True,
-        "kind": "tree",
-        "roots": [os.path.join(WINDIR, "Temp")],
-        "min_age": 3600,
-    },
-    {
-        "id": "browser_cache",
-        "name": "浏览器缓存",
-        "desc": "Edge / Chrome / Firefox 等网页缓存，删除后首次打开网页稍慢",
-        "group": "应用缓存",
-        "risk": "safe",
-        "admin": False,
-        "kind": "globs",
-        "patterns": [os.path.join(p, "**", "*") for p in BROWSER_CACHE_DIRS],
-    },
-    {
-        "id": "app_cache",
-        "name": "常用软件缓存",
-        "desc": "微信 / QQ / 音乐 / 视频剪辑等软件的缓存文件",
-        "group": "应用缓存",
-        "risk": "safe",
-        "admin": False,
-        "kind": "tree",
-        "roots": APP_CACHE_DIRS,
-    },
-    {
-        "id": "thumbnails",
-        "name": "缩略图缓存",
-        "desc": "资源管理器的图片缩略图数据库，会重新生成",
-        "group": "系统垃圾",
-        "risk": "safe",
-        "admin": False,
-        "kind": "globs",
-        "patterns": [
-            os.path.join(LOCAL, "Microsoft", "Windows", "Explorer", "thumbcache_*.db"),
-            os.path.join(LOCAL, "Microsoft", "Windows", "Explorer", "iconcache_*.db"),
-        ],
-    },
-    {
-        "id": "gpu_cache",
-        "name": "显卡着色器缓存",
-        "desc": "NVIDIA / AMD 的着色器缓存，删除后游戏首次加载稍慢",
-        "group": "应用缓存",
-        "risk": "safe",
-        "admin": False,
-        "kind": "tree",
-        "roots": [
-            os.path.join(LOCAL, "D3DSCache"),
-            os.path.join(LOCAL, "NVIDIA", "DXCache"),
-            os.path.join(LOCAL, "NVIDIA", "GLCache"),
-            os.path.join(LOCAL, "AMD", "DxCache"),
-            os.path.join(LOCAL, "AMD", "DxcCache"),
-        ],
-    },
-    {
-        "id": "wer",
-        "name": "错误报告存档",
-        "desc": "系统与应用崩溃时生成的报告文件",
-        "group": "系统垃圾",
-        "risk": "safe",
-        "admin": False,
-        "kind": "tree",
-        "roots": [
-            os.path.join(LOCAL, "Microsoft", "Windows", "WER"),
-            os.path.join(PROGRAMDATA, "Microsoft", "Windows", "WER"),
-        ],
-    },
-    {
-        "id": "crash_dump",
-        "name": "崩溃转储文件",
-        "desc": "程序异常退出时生成的转储文件，通常体积很大",
-        "group": "系统垃圾",
-        "risk": "safe",
-        "admin": True,
-        "kind": "tree",
-        "roots": [
-            os.path.join(LOCAL, "CrashDumps"),
-            os.path.join(WINDIR, "Minidump"),
-            os.path.join(WINDIR, "LiveKernelReports"),
-        ],
-        "extra_files": [os.path.join(WINDIR, "MEMORY.DMP"), os.path.join(WINDIR, "kernel.dmp")],
-    },
-    {
-        "id": "windows_logs",
-        "name": "系统日志文件",
-        "desc": "Windows 与安装程序留下的日志，不影响系统运行",
-        "group": "系统垃圾",
-        "risk": "safe",
-        "admin": True,
-        "kind": "tree",
-        "roots": [
-            os.path.join(WINDIR, "Logs", "CBS"),
-            os.path.join(WINDIR, "Logs", "DISM"),
-            os.path.join(WINDIR, "Logs", "WindowsUpdate"),
-            os.path.join(WINDIR, "Panther", "UnattendGC"),
-        ],
-        "min_age": 86400,
-    },
-    {
-        "id": "update_cache",
-        "name": "Windows 更新缓存",
-        "desc": "已安装更新的安装包残留，可安全清理",
-        "group": "系统垃圾",
-        "risk": "low",
-        "admin": True,
-        "kind": "tree",
-        "roots": [
-            os.path.join(WINDIR, "SoftwareDistribution", "Download"),
-        ],
-    },
-    {
-        "id": "prefetch",
-        "name": "预读取文件",
-        "desc": "系统启动预读缓存，删除后开机与首次启动软件稍慢",
-        "group": "系统垃圾",
-        "risk": "low",
-        "admin": True,
-        "kind": "tree",
-        "roots": [os.path.join(WINDIR, "Prefetch")],
-    },
-    {
-        "id": "recent",
-        "name": "最近使用记录",
-        "desc": "资源管理器的最近访问与跳转列表记录",
-        "group": "系统垃圾",
-        "risk": "safe",
-        "admin": False,
-        "kind": "tree",
-        "roots": [
-            os.path.join(APPDATA, "Microsoft", "Windows", "Recent"),
-        ],
-        "extra_globs": [
-            os.path.join(APPDATA, "Microsoft", "Windows", "Recent", "AutomaticDestinations", "*"),
-            os.path.join(APPDATA, "Microsoft", "Windows", "Recent", "CustomDestinations", "*"),
-        ],
-    },
-    {
-        "id": "recycle_bin",
-        "name": "回收站",
-        "desc": "已删除但仍占用磁盘空间的文件",
-        "group": "系统垃圾",
-        "risk": "caution",
-        "admin": False,
-        "kind": "recycle",
-    },
-]
-
-CATEGORY_MAP = {c["id"]: c for c in CATEGORIES}
-
-
-# ---------------------------------------------------------------------------
-# 扫描
-# ---------------------------------------------------------------------------
-
-def _collect(cat: dict, on_tick=None):
-    """产出 (path, size) 迭代器。"""
-    kind = cat.get("kind")
-    if kind == "globs":
-        seen = set()
-        for pattern in cat.get("patterns", []):
-            for path, size in iter_glob(pattern):
-                low = path.lower()
-                if low in seen:
+            roots.add((key(root), src.patterns))
+            bucket.roots.append(root)
+            for path, st in walk(
+                root,
+                ctx,
+                mode=rule.mode,
+                recursive=src.recursive,
+                patterns=src.patterns,
+                age=age,
+                read_only=protected,
+            ):
+                if protected:
+                    bucket.protected_bytes += st.st_size
+                    bucket.protected_count += 1
                     continue
-                seen.add(low)
-                yield path, size
-    elif kind == "tree":
-        seen = set()
-        for root in cat.get("roots", []):
-            for path, size in walk_files(root, cat.get("min_age", 0), SKIP_FILE_NAMES):
-                low = path.lower()
-                if low in seen:
+                if not seen.claim(path, ctx):
+                    if ctx.truncated:
+                        break
                     continue
-                seen.add(low)
-                yield path, size
-        for path in cat.get("extra_files", []):
-            try:
-                if os.path.isfile(path):
-                    yield path, os.path.getsize(path)
-            except OSError:
-                pass
-        for pattern in cat.get("extra_globs", []):
-            for path, size in iter_glob(pattern):
-                yield path, size
-    # recycle 由 cleaner 单独处理
+                item = File.read(path)
+                if not item or item.mtime_ns > (ctx.now - age * 86400) * 1e9:
+                    ctx.skipped += 1
+                    continue
+                bucket.items.append(item)
+                ctx.found += 1
+            if ctx.truncated and not protected:
+                break
+        if ctx.truncated and not protected:
+            break
+    bucket.items.sort(key=lambda item: item.size, reverse=True)
+    bucket.skipped = ctx.skipped - before
+    return bucket
 
 
-def scan_category(cat: dict) -> dict:
-    if cat.get("kind") == "recycle":
-        from backend import system
+def scan(
+    kind: str,
+    ctx: Context,
+    age_days: int = 1,
+    project: str = "",
+    locations: Locations | None = None,
+    tool: str = "",
+) -> Scan:
+    rules = project_rules(project, ctx) if kind == "project" else rules_for(kind, locations, tool)
+    ctx.check()
+    seen = _Claims()
+    ctx.total = len(rules)
+    # Start the deepest directory trees first. Small rule sets run synchronously.
+    if len(rules) <= 2:
+        result = Scan(kind, [])
+        for i, rule in enumerate(rules):
+            ctx.index, ctx.stage = i, rule.name
+            ctx.tick()
+            result.buckets.append(_scan(rule, ctx, seen, age_days))
+        ctx.check()
+        return result.finish(ctx, root=project, age=age_days, tool=tool)
 
-        size = system.recycle_bin_size()
-        return {
-            "id": cat["id"],
-            "size": size,
-            "files": 0,
-            "accessible": True,
-        }
+    progress_lock = threading.Lock()
+    children = {r.id: Context(ctx.cancel, ctx.ignored, now=ctx.now) for r in rules}
 
-    total = 0
-    count = 0
-    for _path, size in _collect(cat):
-        total += size
-        count += 1
-    return {
-        "id": cat["id"],
-        "size": total,
-        "files": count,
-        "accessible": True,
-    }
+    def report(data):
+        with progress_lock:
+            ctx.stage = data["stage"]
+            ctx.visited = sum(c.visited for c in children.values())
+            ctx.found = sum(c.found for c in children.values())
+            ctx.skipped = sum(c.skipped for c in children.values())
+            ctx.tick(data["path"])
 
+    def run(rule):
+        child = children[rule.id]
+        child.stage = rule.name
+        child.notify = report
+        result = _scan(rule, child, seen, age_days)
+        with progress_lock:
+            ctx.index += 1
+        return result
 
-def public_categories() -> list[dict]:
-    out = []
-    for c in CATEGORIES:
-        out.append(
-            {
-                "id": c["id"],
-                "name": c["name"],
-                "desc": c["desc"],
-                "group": c["group"],
-                "risk": c["risk"],
-                "admin": c["admin"],
-            }
-        )
-    return out
+    heavy = {"npm", "npx", "antigravity_history", "cursor_workspace", "trae_workspace", "pip"}
+    order = sorted(rules, key=lambda r: r.id not in heavy)
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="cache") as pool:
+        futures = {r.id: pool.submit(run, r) for r in order}
+        # Preserve the catalogue order regardless of filesystem timing.
+        result = Scan(kind, [futures[r.id].result() for r in rules])
+    ctx.check()
+    ctx.truncated = any(c.truncated for c in children.values())
+    report({"stage": "整理扫描结果", "path": ""})
+    return result.finish(ctx, root=project, age=age_days, tool=tool)

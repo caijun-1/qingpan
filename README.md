@@ -1,334 +1,116 @@
-# 清盘 · CleanDisk
+<p align="center">
+  <img src="assets/icon.png" width="84" alt="留白的折纸鹤图标">
+</p>
 
-一款为 Windows 打造的极简磁盘清理工具。单文件绿色运行，界面干净，清理规则透明。
+<h1 align="center">留白 · Liubai</h1>
 
-A minimal disk cleaner for Windows. Single-file portable executable, clean interface, transparent cleaning rules.
+<p align="center">
+  Windows 磁盘清理工具，帮你分清缓存、项目文件和 AI 工作记录。
+</p>
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](#系统要求)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](#技术栈)
-[![Size](https://img.shields.io/badge/Binary-18.2%20MB-brightgreen)](#下载)
-[![License](https://img.shields.io/badge/License-Unspecified-lightgrey)](#许可证)
+<p align="center">
+  <a href="https://github.com/caijun-1/qingpan/releases/latest/download/Liubai.exe"><strong>下载 Windows x64 便携版</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/caijun-1/qingpan/releases/latest">发行说明与校验文件</a>
+  &nbsp; · &nbsp; <a href="#english">English</a>
+</p>
 
-> [中文](#中文文档) · [English](#english)
+![留白空间概览，显示磁盘余量、分区使用率与快捷工具](docs/overview.png)
 
----
+> 从 v2.0 起，原「清盘 CleanDisk」更名为「留白 Liubai」。原仓库地址和旧版下载保留。截图使用示例数据。
 
-## 中文文档
+## 第一次使用
 
-### 简介
+1. 下载 `Liubai.exe`，双击运行。通常使用标准权限即可。需要 Windows 10/11 x64 和 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)。
+2. 首页的**全面扫描**检查已知缓存目录。也可以进入 **AI 专清**，只选 Codex、Claude、Cursor 等其中一种工具。
+3. 点击结果查看文件大小、修改时间与完整路径。勾选需要处理的项目，打开确认框再次核对清单。
+4. 默认**移入回收站**。这些文件仍占用磁盘空间，可先在 Windows 回收站还原。确认不再需要后，再单独清空回收站。清空会影响当前用户从其他软件删除的文件。
 
-清盘是一款免安装的 Windows 磁盘清理工具。下载 `清盘.exe` 双击即可使用，不需要安装、不需要管理员权限、不联网、不上传任何数据。
-
-它只做三件事：找出可安全删除的垃圾文件、把大文件挑出来、把结果清楚地摆在你面前。
-
-### 下载
-
-前往本仓库的 [Releases](../../releases) 页面，下载最新的 `清盘.exe`。
-
-- 无需安装，双击运行
-- 单个文件约 18 MB
-- 不写注册表（仅在本机 `%APPDATA%\QingPan\settings.json` 保存界面偏好）
-
-### 功能
-
-| 页面 | 说明 |
-| --- | --- |
-| 概览 | 自动识别所有本地分区（C/D/E/F…），环形图展示已用空间，点击磁盘卡片直接进入该盘的大文件扫描 |
-| 垃圾清理 | 扫描 13 类可清理内容，按分类展示体积并支持逐项勾选，实时显示可释放空间 |
-| 大文件 | 按分区扫描体积超过阈值的文件（默认 200 MB），可随时中止，支持删除到回收站或永久删除 |
-| 设置 | 浅色/深色主题、删除方式（回收站/永久）、大文件阈值、管理员权限重启 |
-
-### 清理范围
-
-全部规则都是显式白名单，逐条列在 [`backend/junk.py`](backend/junk.py) 中，可以自行审阅和修改。
-
-| 分类 | 说明 | 风险 | 需管理员 |
-| --- | --- | --- | --- |
-| 临时文件 | 软件运行时产生的临时数据 | 安全 | 否 |
-| 系统临时文件 | `C:\Windows\Temp` 中的残留数据 | 安全 | 是 |
-| 浏览器缓存 | Edge / Chrome / Firefox / Brave 等的网页缓存 | 安全 | 否 |
-| 常用软件缓存 | 微信、QQ、音乐、视频剪辑等软件的缓存 | 安全 | 否 |
-| 缩略图缓存 | 资源管理器的图片缩略图数据库，会重新生成 | 安全 | 否 |
-| 显卡着色器缓存 | NVIDIA / AMD 着色器缓存，删除后游戏首次加载稍慢 | 安全 | 否 |
-| 错误报告存档 | 系统与应用崩溃时生成的报告 | 安全 | 否 |
-| 崩溃转储文件 | 程序异常退出生成的 dmp 文件，通常体积很大 | 安全 | 否 |
-| Windows 日志 | CBS / DISM / WindowsUpdate 等日志 | 低风险 | 是 |
-| Windows 更新缓存 | 已安装更新的安装包残留 | 低风险 | 是 |
-| 预读取文件 | 系统启动预读缓存，删除后开机与首次启动稍慢 | 低风险 | 是 |
-| 最近使用记录 | 资源管理器的最近访问与跳转列表 | 安全 | 否 |
-| 回收站 | 已删除但仍占用磁盘空间的文件 | 谨慎 | 否 |
-
-### 安全设计
-
-清理工具最大的风险是误删，因此本项目的所有删除路径都受以下约束：
-
-- **只清理白名单目录**，不递归删除整块磁盘
-- **不跟随符号链接与目录重解析点**，避免越界删除
-- **临时文件只删除 1 小时之前的**，避开正在写入的文件
-- **占用中的文件自动跳过**，不会强行解锁
-- **只删除已清空的目录**，绝不删除有内容的文件夹
-- **默认删除到回收站**，可恢复；永久删除与清空回收站都有二次确认
-- **扫描与清理共用同一套规则**，保证"看到多少就能清多少"
-- **不访问网络**，没有任何遥测与上报
-
-### 系统要求
-
-- Windows 10 1809 及以上 / Windows 11
-- WebView2 Runtime（Windows 11 已自带；Windows 10 通常随 Microsoft Edge 一同安装）
-- 清理系统级项目（如 `C:\Windows\Temp`、更新缓存、预读取文件）需要以管理员身份运行，其余项目普通权限即可
-
-### 从源码运行
+**本版未使用代码签名证书。** 在发行页同时下载 `SHA256SUMS.txt`，用 PowerShell 检查下载的 EXE 与发布文件是否一致。
 
 ```powershell
-# 1. 获取代码
+(Get-FileHash -Algorithm SHA256 -LiteralPath .\Liubai.exe).Hash
+Get-Content -LiteralPath .\SHA256SUMS.txt
+```
+
+## 哪些内容可以清理
+
+全面扫描包含 **46 条清理规则**和 **14 条只读统计规则**。另有独立的项目扫描、大文件与重复文件工具。规则、路径和最低保留时间见 [backend/rules.py](backend/rules.py)。
+
+| 功能 | 扫描范围 | 如何处理 |
+| --- | --- | --- |
+| AI 专清 | 16 个工具或数据来源，可单独选择。检查桌面端、命令行、编辑器和自动化浏览器的缓存、旧日志及崩溃转储 | 渲染缓存可推荐，诊断记录需手选。会话、作品、工作区和模型仅统计 |
+| 系统与应用 | 用户和系统临时文件、浏览器、显卡、缩略图、应用缓存、更新下载、旧日志等 | 系统更新、临时目录、诊断记录和最近访问快捷方式需手选 |
+| 开发缓存 | npm、npx、pip、NuGet、Go、Cargo、VS Code | 可能触发重新下载、安装或编译。离线使用的工具建议保留 |
+| 项目缓存 | 指定目录中的 Python 字节码、pytest、mypy、Ruff、Vite、Next.js、Turbo 等缓存 | 单独选择项目后扫描。保留源码目录、构建产物目录和依赖目录本身 |
+| 大文件 | 本地固定磁盘或所选文件夹，默认至少 200 MB | 按名称、路径、大小和时间筛选或排序，可定位原文件 |
+| 重复文件 | 默认至少 5 MB。按大小、首尾片段、完整 SHA-256 和逐字节比较依次核对 | 每组至少保留一份。可自行挑选副本，或明确选择每组保留最新文件 |
+
+### AI 专清
+
+![AI 专清的规则筛选、保护统计与文件选择](docs/ai-results.png)
+
+| 来源 | 检查内容 | 保留内容举例 |
+| --- | --- | --- |
+| Codex | 桌面端及内置浏览器分区、工具目录元数据、旧诊断文件 | 会话、归档、配置、认证、生成图片、可视化项目和工作树 |
+| Claude / Claude Code、ChatGPT | 网页、脚本和图形缓存，Claude 调试日志与崩溃转储 | 项目历史、文件快照、设置与登录数据 |
+| Cursor、Windsurf、Trae、Antigravity、Kiro、Qoder | 代码与渲染缓存、旧日志、崩溃转储 | 工作区、扩展、对话和项目资料 |
+| Gemini CLI、OpenCode、Copilot CLI、OpenClaw | 指定日志目录中符合规则的文件 | Gemini 的 `tmp` 可能包含聊天记录，整目录仅统计 |
+| 浏览器自动化 | Playwright、Puppeteer 临时用户配置下的浏览器缓存 | 浏览器本体、Cookie 和会话数据 |
+| Cline / Roo Code、本地模型 | 只读统计默认位置的任务数据和 Ollama、LM Studio、Hugging Face 模型 | 不提供批量删除入口 |
+
+只检查已知位置。Codex 和 Claude Code 支持 `CODEX_HOME` 与 `CLAUDE_CONFIG_DIR`。应用版本、安装方式和自定义路径会影响识别结果。找不到匹配目录时，留白不会扩大范围去猜测哪些文件可以删除。
+
+<details>
+<summary>查看深色主题</summary>
+
+![留白深色主题](docs/dark.png)
+
+</details>
+
+## 清理前请留意
+
+- **推荐**项目仅在回收站模式下预选，仍需确认。**手动确认**项目默认不选。**仅统计**项目不生成可删除的文件清单。
+- 默认保留最近一天修改的缓存。部分规则要求至少保留 3、7、14 或 30 天，设置中可延长到 90 天。大文件和重复文件遵循各自的大小阈值，不受缓存保留时间限制。
+- 扫描只读。执行前复核文件身份、大小、时间与排除目录，跳过已变化、被占用或没有权限的项目。不会主动解锁、修改文件属性或删除整个文件夹。回收失败不会自动改为永久删除。
+- 对于重要项目，可先在 **设置 → 排除文件夹** 中添加目录。符号链接、重解析点、云端占位文件与多重硬链接不列为清理候选。大文件和重复文件还跳过 Windows、AppData 及常见的工具私有目录。
+- 结果按文件逻辑大小统计，采用 1024 进制。文件压缩、硬链接、稀疏分配和系统活动会影响实际空间变化。单次扫描最多保留 250,000 个候选，重复文件最多列出重复占用最大的 300 组。达到上限时可缩小扫描范围。
+- 扫描和常规清理可以停止，已执行的操作不会回滚。请先关闭相关应用并备份重要文件。永久删除和清空回收站无法通过本工具撤销。
+- 扫描、比对和清理均在本机执行，无需账号或联网服务。偏好、排除目录和最近 50 次汇总记录位于 `%APPDATA%\Liubai\settings.json`。记录不包含被处理的文件名和路径。首次升级会读取旧版主题和大文件阈值，重置删除方式和统计，保留旧配置文件。
+
+## 源码运行与打包
+
+建议使用 Windows x64、Python 3.12 和 PowerShell 7。页面使用本地 HTML、CSS 与 JavaScript，无需 Node 构建。
+
+```powershell
 git clone https://github.com/caijun-1/qingpan.git
-cd qingpan
-
-# 2. 安装依赖（仅一个运行时依赖）
-pip install pywebview
-
-# 3. 启动
-python main.py
+Set-Location qingpan
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.\.venv\Scripts\python.exe main.py
 ```
-
-调试模式下会打开开发者工具：
 
 ```powershell
-$env:QP_DEBUG = "1"
-python main.py
+# 单元测试、原生 WebView2 集成测试
+.\.venv\Scripts\python.exe -m unittest discover -s tests
+.\.venv\Scripts\python.exe tests\native_smoke.py
+
+# 打包，然后检查生成的 Windows 窗口
+.\tools\build.ps1 -Python .\.venv\Scripts\python.exe
+.\tools\check-exe.ps1
 ```
 
-### 打包为单文件 exe
-
-```powershell
-pip install pyinstaller
-
-pyinstaller --noconfirm --clean --onefile --noconsole `
-  --name QingPan `
-  --icon assets/app.ico `
-  --add-data "ui;ui" `
-  --exclude-module PIL `
-  --exclude-module tkinter `
-  main.py
-```
-
-产物位于 `dist\QingPan.exe`。
-
-### 项目结构
-
-```
-qingli/
-├── main.py                  # 程序入口：窗口创建、js_api、事件推送
-├── backend/
-│   ├── system.py            # 磁盘信息、DPI 与工作区、回收站、管理员提权
-│   ├── junk.py              # 13 类垃圾的定义与扫描规则
-│   ├── cleaner.py           # 文件删除、清空回收站、空目录剪枝
-│   ├── largefiles.py        # 大文件遍历扫描
-│   └── window_style.py      # DWM 圆角与无边框窗口缩放
-├── ui/
-│   ├── index.html           # 四个页面 + SVG 图标精灵
-│   ├── styles.css           # 浅色 / 深色主题变量与组件样式
-│   └── app.js               # 状态机、渲染、后端事件分发
-├── assets/
-│   ├── app.ico
-│   └── icon.png
-├── .gitignore
-└── README.md
-```
-
-### 技术栈
-
-| 层 | 选型 |
-| --- | --- |
-| 窗口与渲染 | [pywebview](https://pywebview.flowrl.com/) 6.x + Microsoft Edge WebView2 |
-| 后端逻辑 | Python 3.10+，标准库为主，无重型依赖 |
-| 前端 | 原生 HTML / CSS / JavaScript，无构建步骤、无框架 |
-| 打包 | PyInstaller `--onefile --noconsole` |
-
-选择 WebView2 的原因很直接：系统自带、无需内嵌 Chromium，成品只有 18 MB，而 Electron 方案动辄 150 MB 起步。
-
-### 常见问题
-
-**扫描出 20 GB，实际只清理掉一部分？**
-被其他程序占用的文件会被自动跳过，这属于正常现象。关闭相关软件后重新扫描即可。
-
-**为什么杀毒软件会报警？**
-PyInstaller 的单文件模式会把 Python 解释器解压到临时目录执行，这是常见的启发式误报特征。本项目全部源码公开，可自行审阅或加入信任列表。
-
-**首次启动有点慢？**
-单文件 exe 需要先把自己解压到临时目录，通常会多花 1–2 秒。
-
-**会删除我的个人文件吗？**
-不会。垃圾清理只作用于上表列出的白名单目录；大文件页需要你手动勾选并二次确认才会删除。
-
-**数据会上传吗？**
-不会。程序不包含任何网络请求代码。
-
-### 许可证
-
-本项目目前未附加开源许可证文件。在添加 `LICENSE` 之前，默认保留所有权利。若计划正式开源，建议补充 MIT 或 Apache-2.0 许可证。
-
-### 免责声明
-
-本软件会删除磁盘文件。尽管已在设计上做了多重保护（白名单、二次确认、默认回收站），仍建议在清理前确认重要数据已有备份。使用本软件产生的任何后果由使用者自行承担。
-
----
+打包产物为 `dist\Liubai.exe` 和 `dist\SHA256SUMS.txt`。可选的 [浏览器界面测试](tests/ui_smoke.py) 与 [图标编译](tools/icons.py) 需要 Python 的 Playwright 包和已安装的 Chrome，可通过 `BROWSER_CHANNEL` 改用其他受支持的浏览器通道。详见 [图标和插画说明](docs/artwork.md)。
 
 ## English
 
-### Overview
+**Liubai** (formerly CleanDisk) is a portable Windows disk cleaner with a Chinese-language interface. [Download Liubai.exe](https://github.com/caijun-1/qingpan/releases/latest/download/Liubai.exe) for Windows 10/11 x64 with WebView2. The executable is unsigned. Compare its SHA-256 digest with the checksum on the [release page](https://github.com/caijun-1/qingpan/releases/latest).
 
-CleanDisk (清盘) is a portable disk cleaner for Windows. Download `清盘.exe`, double-click, and it runs — no installer, no administrator rights required, no network access, no telemetry.
+- Scan system, browser, development and AI application caches, or select one source. Review file paths and uncheck anything you want to keep.
+- AI session archives, generated work and local model directories covered by the protected rules are counted separately. They cannot be selected for cleanup.
+- Search a chosen folder for project caches, large files or byte-identical duplicates. The duplicate tool keeps at least one copy per group and compares the remaining copy again before removal.
+- The default operation requests Windows recycling. Recycled files still use disk space. Emptying the bin is a separate operation that also affects files recycled by other applications.
+- Scans and comparisons run locally. Preferences, exclusions and the last 50 summary records are stored under `%APPDATA%\Liubai`. Back up important files before using permanent deletion.
 
-It does three things: find junk files that are safe to remove, surface large files worth reviewing, and present the results clearly.
+## 许可
 
-### Download
-
-Get the latest `清盘.exe` from the [Releases](../../releases) page of this repository.
-
-- No installation — just run it
-- A single ~18 MB executable
-- No registry writes (UI preferences are stored in `%APPDATA%\QingPan\settings.json`)
-
-### Features
-
-| Page | Description |
-| --- | --- |
-| Overview | Detects all local volumes (C/D/E/F…) and renders usage as a ring chart. Click a card to jump straight to a large-file scan of that drive |
-| Junk Cleanup | Scans 13 categories of removable content, shows per-category size, and lets you select items individually |
-| Large Files | Scans a volume for files above a size threshold (200 MB by default). Cancellable at any time; deletes to the Recycle Bin or permanently |
-| Settings | Light/dark theme, delete mode (Recycle Bin / permanent), size threshold, restart with administrator rights |
-
-### What gets cleaned
-
-Every rule is an explicit allow-list defined in [`backend/junk.py`](backend/junk.py) — review or modify it freely.
-
-| Category | Description | Risk | Admin |
-| --- | --- | --- | --- |
-| Temporary files | Temp data produced by running applications | Safe | No |
-| System temp files | Leftovers in `C:\Windows\Temp` | Safe | Yes |
-| Browser caches | Web caches for Edge / Chrome / Firefox / Brave | Safe | No |
-| Application caches | Caches of WeChat, QQ, music and video editing apps | Safe | No |
-| Thumbnail cache | Explorer thumbnail database; regenerated automatically | Safe | No |
-| GPU shader cache | NVIDIA / AMD shader caches; first game launch is slower afterwards | Safe | No |
-| Error reports | Crash reports produced by Windows and applications | Safe | No |
-| Crash dumps | `.dmp` files left by crashed programs, often very large | Safe | No |
-| Windows logs | CBS / DISM / WindowsUpdate logs | Low | Yes |
-| Windows Update cache | Installer leftovers of already-applied updates | Low | Yes |
-| Prefetch data | Boot prefetch cache; boot and first launches get slower afterwards | Low | Yes |
-| Recent items | Explorer recent files and jump lists | Safe | No |
-| Recycle Bin | Files already deleted but still occupying disk space | Caution | No |
-
-### Safety by design
-
-The main risk of any cleaner is deleting the wrong thing, so every delete path is constrained:
-
-- **Allow-listed directories only** — never wipes a whole volume
-- **Never follows symlinks or directory reparse points**
-- **Temp files must be at least 1 hour old**, avoiding files still being written
-- **Locked files are skipped silently** rather than force-unlocked
-- **Only empty directories are removed** — never a folder that still has content
-- **Recycle Bin is the default**, so deletions are recoverable; permanent delete and emptying the Recycle Bin both require confirmation
-- **Scan and clean share the same rules**, so the reported size matches what can actually be freed
-- **No network access**, no telemetry, no reporting
-
-### Requirements
-
-- Windows 10 1809 or later / Windows 11
-- WebView2 Runtime (bundled with Windows 11; usually already present on Windows 10 via Microsoft Edge)
-- Cleaning system-level items (e.g. `C:\Windows\Temp`, update cache, prefetch) requires running as administrator; everything else works with normal user rights
-
-### Run from source
-
-```powershell
-# 1. Clone
-git clone https://github.com/caijun-1/qingpan.git
-cd qingpan
-
-# 2. Install the single runtime dependency
-pip install pywebview
-
-# 3. Launch
-python main.py
-```
-
-Enable DevTools with:
-
-```powershell
-$env:QP_DEBUG = "1"
-python main.py
-```
-
-### Build a single-file executable
-
-```powershell
-pip install pyinstaller
-
-pyinstaller --noconfirm --clean --onefile --noconsole `
-  --name QingPan `
-  --icon assets/app.ico `
-  --add-data "ui;ui" `
-  --exclude-module PIL `
-  --exclude-module tkinter `
-  main.py
-```
-
-The output is `dist\QingPan.exe`.
-
-### Project structure
-
-```
-qingli/
-├── main.py                  # Entry point: window, js_api, event push
-├── backend/
-│   ├── system.py            # Drives, DPI/work area, Recycle Bin, elevation
-│   ├── junk.py              # Definitions and scan rules for 13 categories
-│   ├── cleaner.py           # File deletion, bin emptying, empty-dir pruning
-│   ├── largefiles.py        # Recursive large-file scan
-│   └── window_style.py      # DWM rounded corners and frameless resize
-├── ui/
-│   ├── index.html           # Four pages + SVG icon sprite
-│   ├── styles.css           # Light / dark theme tokens and components
-│   └── app.js               # State machine, rendering, event dispatch
-├── assets/
-│   ├── app.ico
-│   └── icon.png
-├── .gitignore
-└── README.md
-```
-
-### Tech stack
-
-| Layer | Choice |
-| --- | --- |
-| Window & rendering | [pywebview](https://pywebview.flowrl.com/) 6.x + Microsoft Edge WebView2 |
-| Backend | Python 3.10+, standard library only, no heavy dependencies |
-| Frontend | Vanilla HTML / CSS / JavaScript — no build step, no framework |
-| Packaging | PyInstaller `--onefile --noconsole` |
-
-WebView2 was chosen for a simple reason: it ships with the OS, so nothing has to bundle a Chromium runtime. The result is an 18 MB binary instead of the 150 MB+ an Electron build would need.
-
-### FAQ
-
-**The scan reports 20 GB but far less is freed?**
-Files in use by other processes are skipped by design. Close the related applications and scan again.
-
-**Why does antivirus flag the executable?**
-PyInstaller's one-file mode unpacks the Python interpreter into a temp directory at runtime, which matches common heuristic signatures. All source code is public — review it, or add an exception.
-
-**First launch feels slow?**
-A one-file executable must unpack itself to a temp directory first, which adds a second or two.
-
-**Will it delete my personal files?**
-No. Junk cleanup is restricted to the allow-listed directories above; large-file deletion requires manual selection and confirmation.
-
-**Does it send any data anywhere?**
-No. The program contains no networking code.
-
-### License
-
-This project does not ship a license file yet. Until a `LICENSE` is added, all rights are reserved. If you intend to open-source it formally, MIT or Apache-2.0 is recommended.
-
-### Disclaimer
-
-This software deletes files from disk. Multiple safeguards are built in (allow-list, confirmation prompts, Recycle Bin by default), but please make sure important data is backed up before cleaning. Use at your own risk.
+本仓库暂未附加开源许可证。No open-source license is included.

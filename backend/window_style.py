@@ -1,7 +1,9 @@
 """无边框窗口的细节增强：Win11 圆角、原生拖拽缩放边框。"""
+
 from __future__ import annotations
 
 import ctypes
+from contextlib import suppress
 from ctypes import wintypes
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -14,7 +16,13 @@ DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
 
 SUBCLASSPROC = ctypes.WINFUNCTYPE(
-    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM, ctypes.c_size_t, ctypes.c_size_t
+    ctypes.c_ssize_t,
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+    ctypes.c_size_t,
+    ctypes.c_size_t,
 )
 
 try:
@@ -69,20 +77,19 @@ def _make_proc(grip: int):
 def polish_window(hwnd: int, grip: int = 6) -> bool:
     """为无边框窗口添加圆角与四边可拖拽缩放的命中区域。"""
     try:
-        try:
+        with suppress(OSError, AttributeError):
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 wintypes.HWND(hwnd),
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 ctypes.byref(ctypes.c_int(DWMWCP_ROUND)),
                 ctypes.sizeof(ctypes.c_int),
             )
-        except Exception:
-            pass
         if comctl32 is None:
             return False
         proc = _make_proc(grip)
+        if not comctl32.SetWindowSubclass(wintypes.HWND(hwnd), proc, 0x51, 0):
+            return False
         _procs.append(proc)
-        comctl32.SetWindowSubclass(wintypes.HWND(hwnd), proc, 0x51, 0)
         return True
     except Exception:
         return False

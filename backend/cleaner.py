@@ -1,163 +1,186 @@
-"""清理逻辑：删除文件 / 清空回收站 / 大文件删除到回收站。"""
+"""Only operate on previously confirmed snapshots. Never change file permissions."""
+
 from __future__ import annotations
 
 import ctypes
+import msvcrt
 import os
-import stat
+from collections import Counter
 from ctypes import wintypes
 
-from backend import junk, system
+from win32com.shell import shell, shellcon
+
+from backend import largefiles, system
+from backend.paths import Cancelled, Context, File
+from backend.recycle import recycle
+from backend.results import Scan
+
+_DELETE = 0x00010000
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_FILE_DISPOSITION_INFO = 4
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+_kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel.CreateFileW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.HANDLE,
+]
+_kernel.CreateFileW.restype = wintypes.HANDLE
+_kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+_kernel.SetFileInformationByHandle.restype = wintypes.BOOL
+BATCH = 64
 
 
-class _SHFILEOPSTRUCTW(ctypes.Structure):
-    _fields_ = [
-        ("hwnd", wintypes.HWND),
-        ("wFunc", wintypes.UINT),
-        ("pFrom", wintypes.LPCWSTR),
-        ("pTo", wintypes.LPCWSTR),
-        ("fFlags", ctypes.c_uint16),
-        ("fAnyOperationsAborted", wintypes.BOOL),
-        ("hNameMappings", ctypes.c_void_p),
-        ("lpszProgressTitle", wintypes.LPCWSTR),
-    ]
-
-
-FO_DELETE = 3
-FOF_SILENT = 0x0004
-FOF_NOCONFIRMATION = 0x0010
-FOF_ALLOWUNDO = 0x0040
-FOF_NOERRORUI = 0x0400
-FOF_NOCONFIRMMKDIR = 0x0200
-
-shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-shell32.SHFileOperationW.argtypes = [ctypes.POINTER(_SHFILEOPSTRUCTW)]
-
-
-def _long_path(path: str) -> str:
-    if os.name != "nt":
-        return path
-    if path.startswith("\\\\?\\"):
-        return path
-    path = os.path.abspath(path)
-    if len(path) >= 240 and not path.startswith("\\\\"):
-        return "\\\\?\\" + path
-    return path
-
-
-def _force_remove(path: str) -> bool:
+def _exclusive(record: File, *, remove: bool = False) -> bool:
+    """Acquire an exclusive file handle. Permanent deletion applies to that handle."""
+    handle = _kernel.CreateFileW(
+        record.path, 0x80000000 | _DELETE, 0, None, 3, _FILE_FLAG_OPEN_REPARSE_POINT, None
+    )
+    if handle in (None, _INVALID_HANDLE):
+        return False
     try:
-        os.remove(_long_path(path))
-        return True
-    except PermissionError:
-        try:
-            os.chmod(_long_path(path), stat.S_IWRITE)
-            os.remove(_long_path(path))
-            return True
-        except OSError:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        _kernel.CloseHandle(handle)
+        return False
+    try:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink) != (
+            record.dev,
+            record.ino,
+            record.size,
+            record.mtime_ns,
+            1,
+        ):
             return False
+        if remove:
+            delete = ctypes.c_ubyte(1)
+            return bool(
+                _kernel.SetFileInformationByHandle(
+                    handle, _FILE_DISPOSITION_INFO, ctypes.byref(delete), ctypes.sizeof(delete)
+                )
+            )
+        return True
     except OSError:
         return False
+    finally:
+        os.close(fd)
 
 
-def _prune_empty_dirs(root: str):
-    for current, _dirs, _files in os.walk(root, topdown=False):
-        if current == root:
-            continue
-        try:
-            with os.scandir(current) as it:
-                if any(True for _ in it):
-                    continue
-        except OSError:
-            continue
-        try:
-            os.rmdir(current)
-        except OSError:
-            pass
-
-
-def clean_category(cat: dict) -> dict:
-    """清理某个分类，返回释放的字节数与失败数量。"""
-    if cat.get("kind") == "recycle":
-        return empty_recycle_bin()
-
-    freed = 0
-    removed = 0
-    failed = 0
-    for path, size in junk._collect(cat):
-        if _force_remove(path):
-            freed += size
-            removed += 1
-        else:
-            failed += 1
-    if cat.get("kind") == "tree":
-        for root in cat.get("roots", []):
-            if os.path.isdir(root):
-                _prune_empty_dirs(root)
-    return {"id": cat["id"], "freed": freed, "removed": removed, "failed": failed}
-
-
-def empty_recycle_bin() -> dict:
-    before = system.recycle_bin_size()
-    flags = 0x0001 | 0x0002 | 0x0004  # NOCONFIRMATION | NOPROGRESSUI | NOSOUND
-    try:
-        shell32.SHEmptyRecycleBinW(None, None, flags)
-    except Exception:
-        pass
-    after = system.recycle_bin_size()
+def clean(scan: Scan, selected: dict[str, list[File]], mode: str, ctx: Context) -> dict:
+    if mode not in {"recycle", "permanent"}:
+        raise ValueError("请选择处理方式")
+    ctx.total = sum(len(group) for group in selected.values())
+    removed: set[File] = set()
+    reasons = Counter()
+    details = []
+    for ident, records in selected.items():
+        if ctx.cancel.is_set():
+            break
+        b = scan.bucket(ident)
+        if b.risk == "protected":
+            raise ValueError("受保护的数据不允许清理")
+        ctx.stage = "核对重复文件" if b.digest else b.name
+        keep = None
+        if b.digest:
+            chosen = set(records)
+            keep = next((item for item in b.items if item not in chosen and item.current(ctx.ignored)), None)
+            if keep is None:
+                reasons["keeper"] += len(records)
+                ctx.index += len(records)
+                continue
+        count = 0
+        size = 0
+        # For duplicates, recheck a surviving copy immediately before every operation.
+        step = 1 if b.digest else BATCH
+        for start in range(0, len(records), step):
+            if ctx.cancel.is_set():
+                break
+            block = records[start : start + step]
+            ready = []
+            success = set()
+            for record in block:
+                if ctx.cancel.is_set():
+                    break
+                try:
+                    ctx.tick(record.path)
+                    if not record.current(ctx.ignored):
+                        reasons["changed"] += 1
+                    elif keep and not largefiles.identical(keep, record, ctx):
+                        reasons["keeper"] += 1
+                    elif mode == "permanent":
+                        if _exclusive(record, remove=True):
+                            success.add(record)
+                        else:
+                            reasons["locked"] += 1
+                    elif _exclusive(record):
+                        ready.append(record)
+                    else:
+                        reasons["locked"] += 1
+                except Cancelled:
+                    break
+                except OSError:
+                    reasons["locked"] += 1
+                ctx.index += 1
+            if ready and not ctx.cancel.is_set():
+                recycled = recycle(ready, ctx)
+                success.update(recycled)
+                if not ctx.cancel.is_set():
+                    reasons["recycle"] += len(ready) - len(recycled)
+            removed.update(success)
+            ctx.found = len(removed)
+            count += len(success)
+            size += sum(f.size for f in success)
+        if count:
+            # History does not retain file names, paths or duplicate-group names.
+            details.append(
+                {
+                    "name": b.group if scan.kind in {"large", "duplicates"} else b.name,
+                    "count": count,
+                    "size": size,
+                }
+            )
+    if scan.kind == "duplicates" and details:
+        details = [{"name": "重复文件", "count": len(removed), "size": sum(f.size for f in removed)}]
+    scan.after_cleanup(removed)
     return {
-        "id": "recycle_bin",
-        "freed": max(0, before - after),
-        "removed": 0,
-        "failed": 0,
-        "freed_exact": before,
+        "mode": mode,
+        "kind": scan.kind,
+        "removed": len(removed),
+        "size": sum(f.size for f in removed),
+        "failed": sum(reasons.values()),
+        "reasons": dict(reasons),
+        "cancelled": ctx.cancel.is_set(),
+        "details": details,
+        "requested": ctx.total,
     }
 
 
-def delete_to_recycle_bin(paths: list[str]) -> dict:
-    """把文件移到回收站（可恢复）。"""
-    if not paths:
-        return {"freed": 0, "removed": 0, "failed": 0}
-    total = 0
-    valid: list[str] = []
-    missing = 0
-    for p in paths:
-        try:
-            if os.path.isfile(p):
-                total += os.path.getsize(p)
-                valid.append(os.path.abspath(p))
-            else:
-                missing += 1
-        except OSError:
-            missing += 1
-    if not valid:
-        return {"freed": 0, "removed": 0, "failed": missing}
-
-    buf = "\0".join(valid) + "\0\0"
-    op = _SHFILEOPSTRUCTW()
-    op.hwnd = None
-    op.wFunc = FO_DELETE
-    op.pFrom = buf
-    op.pTo = None
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR
-    result = shell32.SHFileOperationW(ctypes.byref(op))
-    if result != 0:
-        return {"freed": 0, "removed": 0, "failed": len(valid) + missing}
-    return {"freed": total, "removed": len(valid), "failed": missing}
-
-
-def delete_permanent(paths: list[str]) -> dict:
-    freed = 0
-    removed = 0
-    failed = 0
-    for p in paths:
-        try:
-            size = os.path.getsize(p)
-        except OSError:
-            failed += 1
-            continue
-        if _force_remove(p):
-            freed += size
-            removed += 1
-        else:
-            failed += 1
-    return {"freed": freed, "removed": removed, "failed": failed}
+def empty_bin(expected: dict) -> dict:
+    """This is a separately confirmed, current-user-only action, never part of clean()."""
+    if not expected["available"] or not expected["count"] or system.recycle_info() != expected:
+        raise ValueError("回收站内容有变化，请刷新后重新确认")
+    flags = shellcon.SHERB_NOCONFIRMATION | shellcon.SHERB_NOPROGRESSUI | shellcon.SHERB_NOSOUND
+    try:
+        shell.SHEmptyRecycleBin(0, None, flags)
+    except Exception:
+        raise ValueError("未能清空回收站，请在资源管理器中检查") from None
+    after = system.recycle_info()
+    if not after["available"]:
+        raise ValueError("无法核对回收站，请在资源管理器中检查")
+    return {
+        "mode": "bin",
+        "kind": "bin",
+        "removed": max(0, expected["count"] - after["count"]),
+        "size": max(0, expected["size"] - after["size"]),
+        "failed": after["count"],
+        "cancelled": False,
+        "details": [],
+        "requested": expected["count"],
+        "reasons": {},
+    }

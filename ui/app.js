@@ -1,746 +1,249 @@
-/* =========================================================
-   清盘 CleanDisk · 前端逻辑
-   ========================================================= */
-const $ = (sel, root = document) => root.querySelector(sel);
-const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+'use strict';
 
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c =>
+  ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
+const num = x => Number(x || 0).toLocaleString('zh-CN');
+const sum = (list, fn) => list.reduce((total, item) => total + fn(item), 0);
+const pages = {
+  home: '空间概览', all: '全面清理', ai: 'AI 专清', dev: '开发缓存',
+  project: '项目缓存', large: '大文件', duplicates: '重复文件',
+  history: '清理记录', settings: '设置', bin: '回收站',
+};
+const labels = {recycle:'移入回收站', permanent:'永久删除', bin:'清空回收站'};
 const state = {
-  drives: [],
-  isAdmin: false,
-  settings: { theme: 'light', delete_mode: 'recycle', min_mb: 200, total_freed: 0, last_clean_at: null },
-  categories: [],
-  results: {},
-  selected: new Set(),
-  scanning: false,
-  cleaning: false,
-  large: { drive: 'C:\\', files: [], scanning: false },
-  page: 'overview',
+  page:'home', settings:{}, drives:[], bin:{}, rules:[], tools:{}, tool:'', admin:false, version:'',
+  scans:{}, choices:{}, filters:{}, folders:{}, search:'', order:'size', offset:0,
+  task:null, launching:false, currentDrive:'', maximized:false, updated:'',
 };
+const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+const dialog = $('#dialog');
+let toastTimer;
+let fileRequest = 0;
+let modalRequest = 0;
+let modalState = null;
+let queryTimer;
 
-const CAT_ICONS = {
-  temp_user: 'i-broom',
-  temp_system: 'i-disk',
-  browser_cache: 'i-overview',
-  app_cache: 'i-folder',
-  thumbnails: 'i-file',
-  gpu_cache: 'i-disk',
-  wer: 'i-alert',
-  crash_dump: 'i-alert',
-  windows_logs: 'i-file',
-  update_cache: 'i-refresh',
-  prefetch: 'i-play',
-  recent: 'i-info',
-  recycle_bin: 'i-trash',
-};
-
-const PAGE_NAMES = { overview: '概览', clean: '垃圾清理', large: '大文件', settings: '设置' };
-
-/* --------------------------- 工具 --------------------------- */
-function fmtBytes(n) {
-  n = Number(n) || 0;
-  if (n < 1) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let i = 0;
-  let v = n;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i += 1;
+function unit(bytes, precision) {
+  const n = Math.max(0, Number(bytes) || 0);
+  const power = Math.min(5, Math.max(0, Math.floor(Math.log2(n || 1) / 10)));
+  const amount = n / 1024 ** power;
+  const digits = precision ?? (power === 0 ? 0 : (amount < 10 ? 2 : 1));
+  return [amount.toLocaleString('zh-CN', {maximumFractionDigits:digits,
+          minimumFractionDigits:precision ?? 0}), ['B','KB','MB','GB','TB','PB'][power]];
+}
+function bytes(value) { return unit(value).join(' '); }
+function when(ms) {
+  const date = new Date(ms);
+  if (Number.isNaN(+date)) return '—';
+  return date.toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',
+    hour:'2-digit',minute:'2-digit',hour12:false}).replaceAll('/', '-');
+}
+function now() {
+  return new Date().toLocaleTimeString('zh-CN', {hour:'2-digit',minute:'2-digit',hour12:false});
+}
+function toast(text, error = false) {
+  const box = $('#toast');
+  box.hidden = false;
+  box.className = error ? 'error' : '';
+  box.innerHTML = icon(error ? 'warn' : 'check', 17) + esc(text);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => box.hidden = true, error ? 5000 : 3200);
+}
+async function call(name, ...args) {
+  if (!window.pywebview?.api?.[name]) throw new Error('请在留白客户端中运行');
+  let value;
+  try {
+    value = await window.pywebview.api[name](...args);
+  } catch {
+    throw new Error('操作未完成，请重试或重启留白');
   }
-  let digits = 0;
-  if (i > 0) digits = v >= 100 ? 0 : v >= 10 ? 1 : 2;
-  return `${v.toFixed(digits)} ${units[i]}`;
+  if (value?.error) throw new Error(value.error);
+  return value;
 }
-
-function esc(str) {
-  return String(str == null ? '' : str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function button(action, text, glyph = '', cls = 'plain', attrs = '') {
+  return `<button type="button" data-do="${action}" class="btn ${cls}" ${attrs}>
+    ${glyph ? icon(glyph, 17) : ''}${esc(text)}</button>`;
 }
-
-function api(method, ...args) {
-  if (!window.pywebview || !window.pywebview.api) return Promise.resolve(null);
-  return window.pywebview.api[method](...args);
+function iconButton(action, label, glyph, extra = '', cls = '') {
+  return `<button type="button" class="icon-button ${cls}" data-do="${action}" title="${esc(label)}"
+    aria-label="${esc(label)}" ${extra}>${icon(glyph, 17)}</button>`;
 }
-
-function toast(message, type = 'ok') {
-  const host = $('#toast-host');
-  const el = document.createElement('div');
-  el.className = `toast${type === 'error' ? ' error' : ''}`;
-  el.innerHTML = `<svg><use href="#${type === 'error' ? 'i-alert' : 'i-check'}"></use></svg><span>${esc(message)}</span>`;
-  host.appendChild(el);
-  setTimeout(() => {
-    el.classList.add('out');
-    setTimeout(() => el.remove(), 260);
-  }, 2600);
+function empty(title, desc = '', glyph = 'empty', content = '') {
+  return `<div class="empty"><span>${icon(glyph, 33)}</span><strong>${esc(title)}</strong>
+    ${desc ? `<p>${esc(desc)}</p>` : ''}${content}</div>`;
 }
-
-function confirmDialog({ title, message, okText = '确定', danger = false }) {
-  return new Promise((resolve) => {
-    const host = $('#modal-host');
-    host.innerHTML = `
-      <div class="modal-mask">
-        <div class="modal">
-          <h3>${esc(title)}</h3>
-          <p>${message}</p>
-          <div class="modal-actions">
-            <button class="btn ghost" data-act="cancel">取消</button>
-            <button class="btn ${danger ? 'danger-ghost' : 'primary'}" data-act="ok">${esc(okText)}</button>
-          </div>
-        </div>
-      </div>`;
-    const close = (val) => {
-      host.innerHTML = '';
-      resolve(val);
-    };
-    $('[data-act="cancel"]', host).onclick = () => close(false);
-    $('[data-act="ok"]', host).onclick = () => close(true);
-    $('.modal-mask', host).onclick = (e) => {
-      if (e.target.classList.contains('modal-mask')) close(false);
-    };
-  });
+function heading(title, subtitle = '', actions = '') {
+  return `<div class="heading"><div><h1>${esc(title)}</h1>
+    ${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>
+    <div class="row head-actions">${actions}</div></div>`;
 }
-
-/* --------------------------- 页面切换 --------------------------- */
-function switchPage(page) {
-  if (!PAGE_NAMES[page]) return;
+function info(t, i = 'info', cls = '') {
+  return `<div class="notice ${cls}">${icon(i,16)}<span>${esc(t)}</span></div>`;
+}
+function controls() {
+  const dark = document.documentElement.dataset.theme === 'dark';
+  $('#controls').innerHTML =
+    iconButton('theme', dark?'切换浅色':'切换深色', dark?'sun':'moon')+'<i></i>'+
+    iconButton('minimize','最小化','min')+
+    iconButton('maximize',state.maximized?'还原':'最大化',state.maximized?'restore':'max')+
+    iconButton('close','关闭','close','','close');
+}
+function applyTheme() {
+  const theme = state.settings.theme;
+  document.documentElement.dataset.theme = theme === 'system' ? (systemDark.matches?'dark':'light') : theme;
+  controls();
+}
+systemDark.addEventListener('change', applyTheme);
+function navigation() {
+  const current = state.page === 'project' ? 'dev' : state.page;
+  const busy = state.task?.kind === 'project' ? 'dev' : state.task?.kind;
+  const link = key => `<button type="button" data-do="nav" data-page="${key}" class="nav-link"
+    ${current === key ? 'aria-current="page"' : ''}>${icon(key === 'home'?'overview':key,20)}
+    <span>${pages[key]}</span>${busy === key ? '<i class="spinner"></i>' : ''}</button>`;
+  $('#nav').innerHTML = link('home')+link('all')+
+    '<div class="nav-label">专项清理</div>'+link('ai')+link('dev')+
+    '<div class="nav-label">文件整理</div>'+link('large')+link('duplicates');
+  $('#preferences').innerHTML = link('history')+link('settings');
+  $('#edition').innerHTML = `<button data-do="nav" data-page="settings" title="运行权限">
+    ${icon('shield',16)}${state.admin ? '管理员权限' : '标准权限'}</button>
+    <span>v${esc(state.version)}</span>`;
+}
+function go(page) {
+  if (!(page in pages)) return;
+  if (dialog.open) dialog.close();
   state.page = page;
-  $$('.nav-item').forEach((el) => el.classList.toggle('active', el.dataset.page === page));
-  $$('.page').forEach((el) => el.classList.toggle('active', el.id === `page-${page}`));
-  $('#crumb').textContent = PAGE_NAMES[page];
-  $('#scroller').scrollTop = 0;
+  state.offset = 0;
+  state.search = '';
+  state.order = 'size';
+  render();
+}
+function render() {
+  fileRequest++;
+  clearTimeout(queryTimer);
+  navigation();
+  const root = $('#main');
+  root.className = 'page-' + state.page;
+  const busy = state.task && state.task.kind !== 'bin' && state.task.kind !== state.page ?
+    `<button class="busy-link" data-do="resume"><i class="spinner"></i>${pages[state.task.kind]}正在${state.task.action === 'scan'?'扫描':'处理'}，查看进度 ${icon('right',14)}</button>` : '';
+  let content = '';
+  if (state.task?.kind === state.page || state.task?.kind === 'bin') content = progressView();
+  else if (state.page === 'home') content = home();
+  else if (state.page === 'settings') content = settingsView();
+  else if (state.page === 'history') content = historyView();
+  else content = toolView();
+  root.innerHTML = busy + content;
+  if ($('#large-rows')) loadLarge();
+  if ($('#progress-label')) paintProgress();
+  if ($('#selection')) syncSelection();
 }
 
-/* --------------------------- 渲染 --------------------------- */
-function renderDrives() {
-  const grid = $('#drive-grid');
-  if (!state.drives.length) {
-    grid.innerHTML = '<div class="empty">没有检测到可用磁盘</div>';
-    return;
-  }
-  grid.innerHTML = state.drives
-    .map((d) => {
-      const pct = Math.max(0.5, Math.min(100, d.percent));
-      const r = 26;
-      const c = 2 * Math.PI * r;
-      const offset = c * (1 - pct / 100);
-      const color = pct >= 90 ? '#ef5350' : pct >= 78 ? '#f0a020' : '';
-      return `
-      <div class="drive-card" data-drive="${esc(d.root)}">
-        <div class="ring">
-          <svg width="62" height="62" viewBox="0 0 62 62">
-            <circle class="ring-track" cx="31" cy="31" r="${r}" fill="none" stroke-width="6"></circle>
-            <circle class="ring-fill" cx="31" cy="31" r="${r}" fill="none" stroke-width="6"
-              stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${c.toFixed(1)}"
-              data-offset="${offset.toFixed(1)}" ${color ? `style="stroke:${color}"` : ''}></circle>
-          </svg>
-          <div class="ring-label">${Math.round(d.percent)}%</div>
+function driveCard(d, i) {
+  const percent = Math.min(100, Math.max(0, Number(d.percent) || 0));
+  const name = d.label && d.label !== '本地磁盘' ? d.label : (d.system ? '系统盘' : '本地磁盘');
+  return `<button type="button" class="panel drive ${percent>=90?'high':percent>=80?'medium':''}"
+    data-do="drive" data-index="${i}" title="查找 ${esc(d.letter)} 盘的大文件">
+    <div class="row drive-name">${diskArt(i,d.system)}
+      <strong class="ellipsis">${esc(name)} (${esc(d.letter)}:)</strong>
+      ${d.fs?`<span class="fs">${esc(d.fs)}</span>`:''}
+      <span class="push used">已用 ${percent}%</span></div>
+    <div class="meter"><div style="width:${percent}%"></div></div>
+    <div class="row drive-size"><span><b>${bytes(d.free)}</b> 可用</span>
+    <span class="push">共 ${bytes(d.total)}</span></div></button>`;
+}
+function home() {
+  const [amount, suffix] = unit(sum(state.drives,d=>d.free), 1);
+  const total = sum(state.drives, d=>d.total);
+  const shortcuts = {ai:'智能体与编辑器',dev:'开发工具与项目',large:'按大小查找',duplicates:'比对相同内容'};
+  const binLabel = state.bin.available ? '回收站  ' + bytes(state.bin.size) : '回收站';
+  const lastScan = state.scans.all;
+  const action = state.task ? button('resume','查看进度','timer','primary big') :
+    button(lastScan ? 'results' : 'full',lastScan?'查看扫描结果':'全面扫描',lastScan?'right':'all','primary big');
+  return `<div class="scroll home-scroll">
+    ${heading(pages.home, '', `<span class="updated">${esc(state.updated)} 更新</span>${button('refresh','刷新','refresh','light')}`)}
+    <div class="landscape">
+      <div class="hero-body">
+        <div class="hero-label">本机可用空间</div>
+        <div class="hero-number">${state.drives.length?amount:'—'} <span>${state.drives.length?suffix:''}</span>
+          <em> / &nbsp;${bytes(total)}</em></div>
+        <div class="row hero-buttons">${action}
+          ${lastScan && !state.task ? button('full','重新扫描','refresh','text') :
+            `<span>${icon('shield',15)}扫描不会删除文件</span>`}
         </div>
-        <div class="drive-info">
-          <div class="drive-title">
-            <span>${esc(d.letter)}:</span>
-            <span class="tag">${esc(d.fs || '本地')}</span>
-            ${d.system ? '<span class="tag">系统</span>' : ''}
-          </div>
-          <div class="drive-sub">可用 <b>${fmtBytes(d.free)}</b> · 共 ${fmtBytes(d.total)}</div>
-          <div class="drive-sub" style="color:var(--text-3);margin-top:2px">${esc(d.label)}</div>
-        </div>
-      </div>`;
-    })
-    .join('');
-
-  requestAnimationFrame(() => {
-    $$('.ring-fill').forEach((el) => {
-      el.style.strokeDashoffset = el.dataset.offset;
-    });
-  });
-
-  $$('.drive-card').forEach((card) => {
-    card.onclick = () => {
-      const root = card.dataset.drive;
-      state.large.drive = root;
-      renderChips();
-      switchPage('large');
-    };
-  });
-}
-
-function renderChips() {
-  const box = $('#drive-chips');
-  if (!state.drives.length) {
-    box.innerHTML = '';
-    return;
-  }
-  if (!state.drives.some((d) => d.root === state.large.drive)) {
-    state.large.drive = state.drives[0].root;
-  }
-  box.innerHTML = state.drives
-    .map((d) => `<button class="chip${d.root === state.large.drive ? ' active' : ''}" data-drive="${esc(d.root)}">${esc(d.letter)}:</button>`)
-    .join('');
-  $$('.chip', box).forEach((btn) => {
-    btn.onclick = () => {
-      state.large.drive = btn.dataset.drive;
-      renderChips();
-    };
-  });
-}
-
-function catRow(cat) {
-  const res = state.results[cat.id];
-  const has = !!res;
-  const size = has ? res.size : 0;
-  const tone = cat.group === '应用缓存' ? 'tone-app' : cat.id === 'recycle_bin' ? 'tone-warn' : 'tone-sys';
-  const badges = [];
-  if (cat.risk === 'low') badges.push('<span class="badge low">低风险</span>');
-  if (cat.risk === 'caution') badges.push('<span class="badge caution">谨慎</span>');
-  if (cat.admin && !state.isAdmin) badges.push('<span class="badge admin">需管理员</span>');
-  const checked = state.selected.has(cat.id);
-  return `
-    <div class="cat-item${checked ? ' checked' : ''}${has ? '' : ' pending'}" data-id="${cat.id}">
-      <div class="cat-check"><svg><use href="#i-check"></use></svg></div>
-      <div class="cat-icon ${tone}"><svg><use href="#${CAT_ICONS[cat.id] || 'i-file'}"></use></svg></div>
-      <div class="cat-body">
-        <div class="cat-name">${esc(cat.name)}${badges.join('')}</div>
-        <div class="cat-desc">${esc(cat.desc)}</div>
       </div>
-      <div class="cat-meta">
-        <span class="cat-files" data-files>${has && res.files ? res.files.toLocaleString('zh-CN') + ' 个文件' : ''}</span>
-        <span class="cat-size${has && size === 0 ? ' zero' : ''}" data-size>${has ? fmtBytes(size) : '未扫描'}</span>
+    </div>
+    <div class="section-title"><h2>本地磁盘</h2>
+      <button type="button" data-do="bin" class="bin-link">${icon('trash',16)}${esc(binLabel)}${icon('right',13)}</button></div>
+    <div class="drives ${state.drives.length===1?'single':''}">
+      ${state.drives.map(driveCard).join('') || info('未检测到本地磁盘，请稍后刷新。','warn')}
+    </div>
+    <div class="section-title"><h2>快捷工具</h2></div>
+    <div class="tools">${Object.keys(shortcuts).map(k => `<button type="button" class="panel shortcut" data-do="nav" data-page="${k}">
+      ${art(k)}<span><strong>${pages[k]}</strong><small>${shortcuts[k]}</small></span>${icon('right',15)}</button>`).join('')}
+    </div>
+  </div>`;
+}
+
+function segmented(key, labelsByValue) {
+  return `<div class="segmented">${Object.entries(labelsByValue).map(([v, name]) =>
+    `<button data-do="pref" data-key="${key}" data-value="${v}"
+    aria-pressed="${String(state.settings[key])===v}">${name}</button>`).join('')}</div>`;
+}
+function selector(key, values, selected, disabled = false) {
+  const names = {tool:'AI 工具范围',root:'扫描位置',min_mb:'大文件起始大小',duplicate_mb:'重复文件起始大小',order:'排序方式',age:'缓存保留时间'};
+  return `<label class="select"><select data-select="${key}" aria-label="${esc(names[key]||key)}" ${disabled?'disabled':''}>
+    ${values.map(([v,l])=>`<option value="${esc(v)}" ${String(v)===String(selected)?'selected':''}>${esc(l)}</option>`).join('')}
+  </select>${icon('down',14)}</label>`;
+}
+function selectSize(key) {
+  const values = key === 'min_mb'?[50,100,200,500,1024,2048,5120]:[1,5,10,50,100,500];
+  return selector(key, values.map(n=>[n,'至少 '+bytes(n*1048576)]), state.settings[key], !!state.task);
+}
+function settingRow(title, desc, control) {
+  return `<div class="setting-row"><div><strong>${esc(title)}</strong><p>${esc(desc)}</p></div>${control}</div>`;
+}
+function settingsView() {
+  const prefs = state.settings;
+  return heading('设置') + `<div class="scroll settings-scroll">
+    <h2>常规</h2><section class="panel">
+      ${settingRow('外观主题','跟随系统时会自动切换浅色与深色。',segmented('theme',{light:'浅色',dark:'深色',system:'跟随系统'}))}
+      ${settingRow('默认处理方式','适用于所有清理工具。永久删除无法从回收站还原。',segmented('delete_mode',{recycle:'移入回收站',permanent:'永久删除'}))}
+      ${settingRow('缓存保留时间','跳过近期修改的文件。若规则要求保留更久，将采用较长时间。',
+        selector('age',[1,3,7,14,30,60,90].map(n=>[n,`至少 ${n} 天`]),prefs.age,!!state.task))}
+      ${settingRow('大文件起始大小','查找大文件时使用的最小体积。',selectSize('min_mb'))}
+      ${settingRow('重复文件起始大小','阈值越低，需要读取的文件越多。',selectSize('duplicate_mb'))}
+    </section>
+    <h2>排除文件夹</h2><section class="panel">
+      ${settingRow('始终跳过以下位置','所有扫描都将跳过这些目录及其子目录。',button('exclude','添加文件夹','add','plain'))}
+      ${prefs.excluded.map((f,i)=>`<div class="setting-row excluded">${icon('folder')}<span>${esc(f)}</span>
+          ${iconButton('remove-exclusion','移除排除项','close',`data-index="${i}"`)}</div>`).join('')}
+    </section>
+    <h2>运行信息</h2><section class="panel">
+      ${settingRow(state.admin?'管理员权限':'标准权限',state.admin?'已使用管理员权限运行。':'访问受限的系统目录时可能需要管理员权限。',
+        state.admin?icon('shield',22):button('elevate','以管理员身份重启','shield'))}
+      <div class="setting-row about"><img src="../assets/icon.svg" alt="" width="38" height="38">
+        <div><strong>留白 Liubai &nbsp; v${esc(state.version)}</strong>
+        <p>扫描和清理均在本机进行。设置与汇总记录保存在 %APPDATA%\\Liubai。</p></div></div>
+    </section></div>`;
+}
+function historyView() {
+  const s = state.settings;
+  return heading('清理记录','仅在本机保留最近 50 次记录，不记录文件名和路径。',
+    button('clear-history','清除记录','trash','plain',s.history.length?'':'disabled'))+
+    `<div class="scroll history">
+      <div class="panel history-summary">
+        <div><small>累计移入回收站</small><b>${bytes(s.recycled)}</b></div>
+        <div><small>累计永久删除</small><b>${bytes(s.deleted)}</b></div>
+        <div><small>当前回收站</small><b>${state.bin.available?bytes(state.bin.size):'—'}</b></div>
+        ${button('bin','管理回收站','trash')}
       </div>
-      <div class="scan-sweep"></div>
-    </div>`;
-}
-
-function renderCategories() {
-  const list = $('#cat-list');
-  const groups = new Map();
-  state.categories.forEach((cat) => {
-    if (!groups.has(cat.group)) groups.set(cat.group, []);
-    groups.get(cat.group).push(cat);
-  });
-  list.innerHTML = Array.from(groups.entries())
-    .map(
-      ([group, items]) => `
-      <div class="cat-group">
-        <div class="group-label">${esc(group)}</div>
-        ${items.map(catRow).join('')}
-      </div>`
-    )
-    .join('');
-
-  $$('.cat-item', list).forEach((row) => {
-    row.onclick = () => toggleCat(row.dataset.id);
-  });
-  syncSelectionUI();
-}
-
-function patchCatRow(id) {
-  const row = $(`.cat-item[data-id="${id}"]`);
-  const res = state.results[id];
-  if (!row || !res) return;
-  row.classList.remove('scanning');
-  const sizeEl = $('[data-size]', row);
-  const filesEl = $('[data-files]', row);
-  sizeEl.textContent = fmtBytes(res.size);
-  sizeEl.classList.toggle('zero', !res.size);
-  filesEl.textContent = res.files ? `${res.files.toLocaleString('zh-CN')} 个文件` : '';
-  row.classList.add('done-anim');
-  setTimeout(() => row.classList.remove('done-anim'), 450);
-}
-
-function toggleCat(id) {
-  if (!state.results[id]) return;
-  if (state.selected.has(id)) state.selected.delete(id);
-  else state.selected.add(id);
-  const row = $(`.cat-item[data-id="${id}"]`);
-  if (row) row.classList.toggle('checked', state.selected.has(id));
-  syncSelectionUI();
-}
-
-function syncSelectionUI() {
-  let total = 0;
-  let selectedSize = 0;
-  state.categories.forEach((cat) => {
-    const r = state.results[cat.id];
-    if (!r) return;
-    total += r.size;
-    if (state.selected.has(cat.id)) selectedSize += r.size;
-  });
-
-  $('#sum-size').textContent = fmtBytes(total);
-  $('#sum-selected').textContent = fmtBytes(selectedSize);
-  $('#action-count').textContent = String(state.selected.size);
-  $('#action-size').textContent = fmtBytes(selectedSize);
-  $('#btn-clean').disabled = state.selected.size === 0 || state.cleaning || state.scanning;
-
-  const badge = $('#nav-badge');
-  if (total > 0) {
-    badge.hidden = false;
-    badge.textContent = fmtBytes(total);
-  } else {
-    badge.hidden = true;
-  }
-
-  const allSelectable = state.categories.filter((c) => (state.results[c.id] || {}).size > 0);
-  const allSelected = allSelectable.length > 0 && allSelectable.every((c) => state.selected.has(c.id));
-  $('#btn-select-all').textContent = allSelected ? '取消全选' : '全选';
-}
-
-function updateStats() {
-  $('#stat-total').textContent = fmtBytes(state.settings.total_freed || 0);
-  $('#stat-last').textContent = state.settings.last_clean_at || '暂无记录';
-  $('#stat-admin').textContent = state.isAdmin ? '管理员' : '标准用户';
-  $('#admin-text').textContent = state.isAdmin ? '管理员权限' : '标准权限';
-  $('#admin-pill').classList.toggle('on', state.isAdmin);
-  $('#perm-desc').textContent = state.isAdmin
-    ? '已获得管理员权限，可以清理 Windows 更新缓存、系统日志等项目'
-    : '标准权限下，Windows 更新缓存、系统日志等少数项目无法清理';
-  $('#btn-elevate').style.display = state.isAdmin ? 'none' : '';
-  $('#ver').textContent = state.version || '1.0.0';
-}
-
-/* --------------------------- 扫描垃圾 --------------------------- */
-async function startScan() {
-  if (state.scanning || state.cleaning) return;
-  state.scanning = true;
-  state.results = {};
-  state.selected.clear();
-  renderCategories();
-
-  $('#btn-scan').disabled = true;
-  $('#scan-btn-text').textContent = '扫描中';
-  $('#scan-status').textContent = '正在准备扫描…';
-  $('#scan-bar').style.width = '2%';
-  $('#hero-metric').textContent = '—';
-  if (state.page !== 'clean') switchPage('clean');
-
-  const res = await api('scan_junk');
-  if (!res || !res.started) {
-    state.scanning = false;
-    $('#btn-scan').disabled = false;
-    $('#scan-btn-text').textContent = '重新扫描';
-    toast('当前有任务正在进行，请稍候', 'error');
-  }
-}
-
-function onJunkStart(data) {
-  state.scanTotal = data.total || 13;
-  $('#scan-status').textContent = '开始扫描…';
-}
-
-function onJunkItemStart(data) {
-  const row = $(`.cat-item[data-id="${data.id}"]`);
-  if (row) {
-    row.classList.add('scanning');
-    const sizeEl = $('[data-size]', row);
-    if (sizeEl) sizeEl.textContent = '扫描中';
-  }
-  const cat = state.categories.find((c) => c.id === data.id);
-  if (cat) $('#scan-status').textContent = `正在扫描 · ${cat.name}`;
-  const total = state.scanTotal || 13;
-  $('#scan-bar').style.width = `${Math.min(96, ((data.index || 0) / total) * 100 + 4)}%`;
-}
-
-function onJunkItem(data) {
-  state.results[data.id] = { size: data.size || 0, files: data.files || 0 };
-  patchCatRow(data.id);
-  const total = data.total || state.scanTotal || 13;
-  $('#scan-bar').style.width = `${Math.min(99, ((data.index + 1) / total) * 100)}%`;
-  syncSelectionUI();
-}
-
-function onJunkDone(data) {
-  state.scanning = false;
-  state.scanTotal = 0;
-  $('#btn-scan').disabled = false;
-  $('#scan-btn-text').textContent = '重新扫描';
-  $('#scan-bar').style.width = '100%';
-  const total = data.total_size || 0;
-  $('#scan-status').textContent = total > 0 ? `扫描完成，共发现 ${fmtBytes(total)} 可清理内容` : '扫描完成，磁盘很干净';
-  $('#hero-metric').textContent = total > 0 ? fmtBytes(total) : '0 B';
-  $('#hero-hint').textContent = '上次扫描完成于 ' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-
-  state.categories.forEach((cat) => {
-    const r = state.results[cat.id];
-    if (r && r.size > 0 && cat.risk !== 'caution') state.selected.add(cat.id);
-  });
-  $$('.cat-item').forEach((row) => row.classList.toggle('checked', state.selected.has(row.dataset.id)));
-  syncSelectionUI();
-  setTimeout(() => {
-    $('#scan-bar').style.width = '0%';
-  }, 900);
-}
-
-/* --------------------------- 执行清理 --------------------------- */
-async function startClean() {
-  if (!state.selected.size || state.scanning || state.cleaning) return;
-  const ids = Array.from(state.selected);
-  const totalSize = ids.reduce((sum, id) => sum + ((state.results[id] || {}).size || 0), 0);
-
-  if (ids.includes('recycle_bin')) {
-    const ok = await confirmDialog({
-      title: '清空回收站？',
-      message: `回收站中的文件清空后将无法恢复（约 ${fmtBytes((state.results.recycle_bin || {}).size || 0)}）。确定继续吗？`,
-      okText: '清空回收站',
-      danger: true,
-    });
-    if (!ok) return;
-  }
-
-  state.cleaning = true;
-  $('#btn-clean').disabled = true;
-  $('#btn-scan').disabled = true;
-  $('#scan-btn-text').textContent = '清理中';
-  $('#scan-status').textContent = '正在清理…';
-  $('#scan-bar').style.width = '3%';
-
-  const res = await api('clean', ids);
-  if (!res || !res.started) {
-    state.cleaning = false;
-    $('#btn-clean').disabled = false;
-    $('#btn-scan').disabled = false;
-    $('#scan-btn-text').textContent = '扫描';
-    toast('当前有任务正在进行', 'error');
-    return;
-  }
-  state.cleanTotal = ids.length;
-  state.cleanSize = totalSize;
-}
-
-function onCleanItemStart(data) {
-  const row = $(`.cat-item[data-id="${data.id}"]`);
-  if (row) row.classList.add('scanning');
-  const cat = state.categories.find((c) => c.id === data.id);
-  if (cat) $('#scan-status').textContent = `正在清理 · ${cat.name}`;
-}
-
-function onCleanItem(data) {
-  const row = $(`.cat-item[data-id="${data.id}"]`);
-  if (row) {
-    row.classList.remove('scanning');
-    row.classList.remove('checked');
-    const sizeEl = $('[data-size]', row);
-    if (sizeEl) {
-      sizeEl.textContent = '已清理';
-      sizeEl.classList.add('zero');
-    }
-    const filesEl = $('[data-files]', row);
-    if (filesEl) filesEl.textContent = '';
-  }
-  if (state.results[data.id]) {
-    state.results[data.id].size = 0;
-    state.results[data.id].files = 0;
-  }
-  state.selected.delete(data.id);
-  const total = state.cleanTotal || 1;
-  const idx = Object.keys(state.results || {}).length;
-  $('#scan-bar').style.width = `${Math.min(99, (idx / total) * 100)}%`;
-  syncSelectionUI();
-}
-
-async function onCleanDone(data) {
-  state.cleaning = false;
-  $('#btn-scan').disabled = false;
-  $('#scan-btn-text').textContent = '重新扫描';
-  $('#btn-clean').disabled = true;
-  $('#scan-bar').style.width = '100%';
-  syncSelectionUI();
-
-  if (data.freed > 0) {
-    $('#scan-status').textContent = `清理完成，本次释放 ${fmtBytes(data.freed)}`;
-    toast(`已释放 ${fmtBytes(data.freed)} 空间`);
-  } else {
-    $('#scan-status').textContent = data.failed ? '部分文件正在使用中，未能清理' : '没有可清理的内容';
-    if (data.failed) toast('部分文件被占用，已自动跳过', 'error');
-  }
-
-  state.settings.total_freed = data.total_freed;
-  state.settings.last_clean_at = new Date().toISOString().slice(0, 16).replace('T', ' ');
-  if (data.drives) {
-    state.drives = data.drives;
-    renderDrives();
-    renderChips();
-  }
-  updateStats();
-  $('#hero-metric').textContent = '0 B';
-  setTimeout(() => {
-    $('#scan-bar').style.width = '0%';
-  }, 900);
-}
-
-/* --------------------------- 大文件 --------------------------- */
-function renderFiles(files) {
-  const list = $('#file-list');
-  if (!files.length) {
-    list.innerHTML = `
-      <div class="empty">
-        <svg><use href="#i-empty"></use></svg>
-        <div>这个分区里没有找到符合条件的大文件</div>
-      </div>`;
-    return;
-  }
-  list.innerHTML = files
-    .map(
-      (f) => `
-      <div class="file-row" data-path="${esc(f.path)}">
-        <div class="file-icon"><svg><use href="#i-file"></use></svg></div>
-        <div class="file-body">
-          <div class="file-name">${esc(f.name)}</div>
-          <div class="file-path">${esc(f.dir)}</div>
-        </div>
-        <div class="file-size">${fmtBytes(f.size)}</div>
-        <div class="row-actions">
-          <button class="icon-btn" data-act="reveal" title="打开所在位置"><svg><use href="#i-folder"></use></svg></button>
-          <button class="icon-btn danger" data-act="delete" title="删除"><svg><use href="#i-trash"></use></svg></button>
-        </div>
-      </div>`
-    )
-    .join('');
-
-  $$('.file-row', list).forEach((row) => {
-    const path = row.dataset.path;
-    $('[data-act="reveal"]', row).onclick = (e) => {
-      e.stopPropagation();
-      api('reveal_path', path);
-    };
-    $('[data-act="delete"]', row).onclick = async (e) => {
-      e.stopPropagation();
-      await removeFile(path, row);
-    };
-    row.ondblclick = () => api('reveal_path', path);
-  });
-}
-
-async function removeFile(path, row) {
-  const mode = state.settings.delete_mode;
-  const name = path.split('\\').pop();
-  const ok = await confirmDialog({
-    title: mode === 'permanent' ? '永久删除该文件？' : '删除该文件？',
-    message:
-      mode === 'permanent'
-        ? `「${esc(name)}」将被永久删除，无法通过回收站找回。`
-        : `「${esc(name)}」将被移到回收站，可以随时还原。`,
-    okText: '删除',
-    danger: mode === 'permanent',
-  });
-  if (!ok) return;
-
-  const res = await api('delete_files', [path], mode);
-  if (res && res.freed > 0) {
-    row.style.transition = 'opacity .2s, transform .2s';
-    row.style.opacity = '0';
-    row.style.transform = 'translateX(12px)';
-    setTimeout(() => row.remove(), 200);
-    toast(`已删除，释放 ${fmtBytes(res.freed)}`);
-    if (res.drives) {
-      state.drives = res.drives;
-      renderDrives();
-    }
-    if (res.total_freed) {
-      state.settings.total_freed = res.total_freed;
-      state.settings.last_clean_at = new Date().toISOString().slice(0, 16).replace('T', ' ');
-      updateStats();
-    }
-  } else {
-    toast('删除失败，文件可能正在被使用', 'error');
-  }
-}
-
-async function startLargeScan() {
-  if (state.large.scanning) return;
-  state.large.scanning = true;
-  $('#btn-scan-large').disabled = true;
-  $('#btn-cancel-large').hidden = false;
-  $('#large-status').classList.add('show');
-  $('#large-bar').style.width = '2%';
-  $('#large-path').textContent = '准备扫描 ' + state.large.drive;
-  $('#file-list').innerHTML = '';
-
-  const res = await api('scan_large', state.large.drive, Number($('#min-size').value));
-  if (!res || !res.started) {
-    state.large.scanning = false;
-    $('#btn-scan-large').disabled = false;
-    $('#btn-cancel-large').hidden = true;
-    $('#large-status').classList.remove('show');
-    toast('当前有任务正在进行', 'error');
-  }
-}
-
-function onLargeDone(data) {
-  state.large.scanning = false;
-  $('#btn-scan-large').disabled = false;
-  $('#btn-cancel-large').hidden = true;
-  $('#large-status').classList.remove('show');
-  if (data.error) {
-    $('#file-list').innerHTML = `<div class="empty"><div>${esc(data.error)}</div></div>`;
-    return;
-  }
-  state.large.files = data.files || [];
-  renderFiles(state.large.files);
-  const msg = data.cancelled ? '已停止扫描' : `找到 ${data.total_count} 个大文件，共 ${fmtBytes(data.total_size)}`;
-  toast(msg);
-}
-
-/* --------------------------- 设置 --------------------------- */
-function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light';
-  $$('#seg-theme button').forEach((b) => b.classList.toggle('active', b.dataset.value === theme));
-}
-
-function bindSettings() {
-  $$('#seg-theme button').forEach((btn) => {
-    btn.onclick = async () => {
-      state.settings.theme = btn.dataset.value;
-      applyTheme(state.settings.theme);
-      await api('save_settings', { theme: state.settings.theme });
-    };
-  });
-  $$('#seg-delete button').forEach((btn) => {
-    btn.onclick = async () => {
-      state.settings.delete_mode = btn.dataset.value;
-      $$('#seg-delete button').forEach((b) => b.classList.toggle('active', b === btn));
-      await api('save_settings', { delete_mode: state.settings.delete_mode });
-    };
-  });
-  $$('#seg-size button').forEach((btn) => {
-    btn.onclick = async () => {
-      state.settings.min_mb = Number(btn.dataset.value);
-      $$('#seg-size button').forEach((b) => b.classList.toggle('active', b === btn));
-      $('#min-size').value = String(state.settings.min_mb);
-      await api('save_settings', { min_mb: state.settings.min_mb });
-    };
-  });
-
-  $('#btn-elevate').onclick = async () => {
-    const ok = await confirmDialog({
-      title: '以管理员身份重启？',
-      message: '重启后可清理 Windows 更新缓存、系统临时文件等需要更高权限的项目。当前窗口会自动关闭。',
-      okText: '立即重启',
-    });
-    if (ok) await api('elevate');
-  };
-}
-
-/* --------------------------- 事件绑定 --------------------------- */
-function bindEvents() {
-  $$('.nav-item').forEach((btn) => {
-    btn.onclick = () => switchPage(btn.dataset.page);
-  });
-
-  $('#win-min').onclick = () => api('minimize');
-  $('#win-max').onclick = () => api('toggle_maximize');
-  $('#win-close').onclick = () => api('close');
-
-  $('#btn-refresh').onclick = async () => {
-    const res = await api('refresh_drives');
-    if (res) {
-      state.drives = res.drives;
-      state.isAdmin = res.is_admin;
-      renderDrives();
-      renderChips();
-      updateStats();
-      toast('磁盘信息已刷新');
-    }
-  };
-
-  $('#btn-hero-scan').onclick = startScan;
-  $('#btn-scan').onclick = startScan;
-  $('#btn-clean').onclick = startClean;
-
-  $('#btn-select-all').onclick = () => {
-    const selectable = state.categories.filter((c) => (state.results[c.id] || {}).size > 0);
-    const allSelected = selectable.length > 0 && selectable.every((c) => state.selected.has(c.id));
-    state.selected.clear();
-    if (!allSelected) selectable.forEach((c) => state.selected.add(c.id));
-    $$('.cat-item').forEach((row) => row.classList.toggle('checked', state.selected.has(row.dataset.id)));
-    syncSelectionUI();
-  };
-
-  $('#btn-scan-large').onclick = startLargeScan;
-  $('#btn-cancel-large').onclick = () => api('cancel');
-  $('#min-size').onchange = () => {
-    state.settings.min_mb = Number($('#min-size').value);
-    api('save_settings', { min_mb: state.settings.min_mb });
-  };
-
-  $('#admin-pill').onclick = () => {
-    if (!state.isAdmin) $('#btn-elevate').click();
-  };
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') $('#modal-host').innerHTML = '';
-  });
-}
-
-/* --------------------------- 后端事件 --------------------------- */
-window.__qp = (evt) => {
-  if (!evt || !evt.type) return;
-  const data = evt.data || {};
-  switch (evt.type) {
-    case 'junk_start':
-      onJunkStart(data);
-      break;
-    case 'junk_item_start':
-      onJunkItemStart(data);
-      break;
-    case 'junk_item':
-      onJunkItem(data);
-      break;
-    case 'junk_done':
-      onJunkDone(data);
-      break;
-    case 'clean_start':
-      state.cleanTotal = data.total;
-      break;
-    case 'clean_item_start':
-      onCleanItemStart(data);
-      break;
-    case 'clean_item':
-      onCleanItem(data);
-      break;
-    case 'clean_done':
-      onCleanDone(data);
-      break;
-    case 'large_start':
-      $('#large-status').classList.add('show');
-      break;
-    case 'large_progress': {
-      const p = data;
-      $('#large-path').textContent = p.current || '';
-      const pct = Math.min(92, Math.max(4, Math.log10(1 + (p.scanned || 0)) * 12));
-      $('#large-bar').style.width = `${pct}%`;
-      break;
-    }
-    case 'large_done':
-      onLargeDone(data);
-      break;
-    default:
-      break;
-  }
-};
-
-/* --------------------------- 启动 --------------------------- */
-async function boot() {
-  const info = await api('boot');
-  if (!info) return;
-  state.version = info.version;
-  state.drives = info.drives || [];
-  state.isAdmin = info.is_admin;
-  state.settings = Object.assign(state.settings, info.settings || {});
-  state.categories = info.categories || [];
-
-  applyTheme(state.settings.theme);
-  $$('#seg-delete button').forEach((b) => b.classList.toggle('active', b.dataset.value === state.settings.delete_mode));
-  $$('#seg-size button').forEach((b) => b.classList.toggle('active', Number(b.dataset.value) === Number(state.settings.min_mb)));
-  $('#min-size').value = String(state.settings.min_mb);
-
-  renderDrives();
-  renderChips();
-  renderCategories();
-  updateStats();
-  bindEvents();
-  bindSettings();
-}
-
-if (window.pywebview && window.pywebview.api) {
-  boot();
-} else {
-  window.addEventListener('pywebviewready', boot);
+      ${info('移入回收站的文件仍占用空间。统计采用文件大小，磁盘实际余量请查看空间概览。')}
+      <section class="panel">
+        ${s.history.map(row=>`<div class="history-row">
+          <span class="tile ${row.kind}">${icon(row.kind==='bin'?'trash':row.kind,20)}</span>
+          <div><strong>${pages[row.kind]}</strong><p>${esc(row.time)}${row.cancelled?' · 已停止':''}</p></div>
+          <span>${labels[row.mode]}</span><span>${num(row.removed)} 项${row.failed?' · 跳过 '+num(row.failed)+' 项':''}</span>
+          <b>${bytes(row.size)}</b></div>`).join('')||empty('暂无清理记录','完成首次清理后，记录会显示在这里。','history')}
+      </section></div>`;
 }
